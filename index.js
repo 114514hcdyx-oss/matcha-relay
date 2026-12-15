@@ -314,6 +314,26 @@ function fetchConfig(url, redirectsLeft) {
 }
 fetchConfig();
 
+// URnetwork daily quota for the subscription-userinfo header.
+// Cached 5 minutes; falls back to the last good value on fetch failure.
+let subInfoCache = { at: 0, value: 'upload=0; download=0; total=32212254720; expire=0' };
+function subUserinfo() {
+  if (Date.now() - subInfoCache.at < 300000) return Promise.resolve(subInfoCache.value);
+  const key = process.env.UR_API_KEY || '';
+  if (!key) return Promise.resolve(subInfoCache.value);
+  return fetch('https://api.bringyour.com/subscription/balance', {
+    headers: { authorization: `Bearer ${key}` },
+    signal: AbortSignal.timeout(8000),
+  }).then((r) => r.json()).then((d) => {
+    const start = d.start_balance_byte_count || 32212254720;
+    const used = Math.max(start - (d.balance_byte_count || start), 0);
+    const nextMidnightUtc = Math.floor(Date.now() / 86400000) * 86400 + 86400;
+    const value = `upload=0; download=${used}; total=${start}; expire=${nextMidnightUtc}`;
+    subInfoCache = { at: Date.now(), value };
+    return value;
+  }).catch(() => subInfoCache.value);
+}
+
 // Traffic counters for quota watching (Render free outbound 5GB/month).
 // In-memory only: resets on deploy/restart; the patrol accumulates deltas.
 const stats = { startedAt: new Date().toISOString(), up: 0, down: 0, conns: 0 };
@@ -321,6 +341,25 @@ const stats = { startedAt: new Date().toISOString(), up: 0, down: 0, conns: 0 };
 const server = http.createServer((req, res) => {
   let pathname = '/';
   try { pathname = new URL(req.url, 'http://x').pathname; } catch {}
+  if (pathname.startsWith('/sub/')) {
+    // Subscription endpoint: serves the FlClash YAML from env SUB_YAML
+    // with a subscription-userinfo header so FlClash shows quota usage
+    // like commercial subscriptions do. Path token = env SUB_TOKEN.
+    const token = process.env.SUB_TOKEN || '';
+    if (!token || pathname !== `/sub/${token}`) { res.writeHead(404); res.end(); return; }
+    const yaml = process.env.SUB_YAML || '';
+    if (!yaml) { res.writeHead(404); res.end(); return; }
+    subUserinfo().then((info) => {
+      res.writeHead(200, {
+        'content-type': 'text/yaml; charset=utf-8',
+        'subscription-userinfo': info,
+        'profile-update-interval': '24',
+        'content-disposition': 'attachment; filename="home-line.yaml"',
+      });
+      res.end(yaml);
+    }).catch(() => { res.writeHead(200, { 'content-type': 'text/yaml; charset=utf-8' }); res.end(yaml); });
+    return;
+  }
   if (pathname === '/stats') {
     // Guard: caller must present a configured line UUID as the token.
     const tok = req.headers['x-stats-token'] || '';
