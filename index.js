@@ -231,7 +231,7 @@ function loadInlineConfig() {
     for (const [id, l] of Object.entries(cfg.lines || {})) {
       const ub = uuidBytes(l.uuid);
       if (ub && l.path && l.ur_host && l.ur_port) {
-        next[l.path] = { uuidBuf: ub, ur_host: l.ur_host, ur_port: l.ur_port, id };
+        next[l.path] = { uuidBuf: ub, uuid: l.uuid, ur_host: l.ur_host, ur_port: l.ur_port, id };
       }
     }
     if (Object.keys(next).length) {
@@ -291,7 +291,7 @@ function fetchConfig(url, redirectsLeft) {
         for (const [id, l] of Object.entries(cfg.lines || {})) {
           const ub = uuidBytes(l.uuid);
           if (ub && l.path && l.ur_host && l.ur_port) {
-            next[l.path] = { uuidBuf: ub, ur_host: l.ur_host, ur_port: l.ur_port, id };
+            next[l.path] = { uuidBuf: ub, uuid: l.uuid, ur_host: l.ur_host, ur_port: l.ur_port, id };
           }
         }
         if (Object.keys(next).length) {
@@ -314,7 +314,22 @@ function fetchConfig(url, redirectsLeft) {
 }
 fetchConfig();
 
+// Traffic counters for quota watching (Render free outbound 5GB/month).
+// In-memory only: resets on deploy/restart; the patrol accumulates deltas.
+const stats = { startedAt: new Date().toISOString(), up: 0, down: 0, conns: 0 };
+
 const server = http.createServer((req, res) => {
+  let pathname = '/';
+  try { pathname = new URL(req.url, 'http://x').pathname; } catch {}
+  if (pathname === '/stats') {
+    // Guard: caller must present a configured line UUID as the token.
+    const tok = req.headers['x-stats-token'] || '';
+    const ok = Object.values(LINES).some((l) => l.uuid === tok);
+    if (!ok) { res.writeHead(404); res.end(); return; }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ...stats, outbound: stats.up + stats.down }));
+    return;
+  }
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
   res.end('<!doctype html><title>Notes</title><h1>Notes</h1><p>Personal notes service. Nothing to see here.</p><!-- relay-entry 2026-12-12 degrade+token+probe -->');
 });
@@ -548,6 +563,7 @@ wss.on('connection', (ws, req) => {
 
   ws.on('message', (data) => {
     const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
+    stats.up += chunk.length;
     if (headerDone) {
       if (remote && remote.writable) {
         if (!remote.write(chunk) && ws._socket) {
@@ -611,7 +627,9 @@ wss.on('connection', (ws, req) => {
       for (const p of pending) remote.write(p);
       pending = [];
       pendingBytes = 0;
+      stats.conns += 1;
       remote.on('data', (d) => {
+        stats.down += d.length;
         if (ws.readyState !== ws.OPEN) return;
         ws.send(d);
         if (ws.bufferedAmount > 1024 * 1024) {
