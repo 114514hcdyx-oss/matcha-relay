@@ -537,6 +537,12 @@ wss.on('connection', (ws, req) => {
   let remote = null;
   let headerDone = false;
   let resumeTimer = null;
+  // Bytes the client sends while the upstream dial is still running.
+  // mihomo-family clients send the TLS ClientHello immediately after the
+  // VLESS header; dropping these bytes breaks the handshake (the dial
+  // takes 0.7-5s through the UR edge), so buffer and flush on dial ok.
+  let pending = [];
+  let pendingBytes = 0;
 
   function fail() { try { ws.close(); } catch {} if (remote) remote.destroy(); }
 
@@ -549,6 +555,10 @@ wss.on('connection', (ws, req) => {
           try { ws._socket.pause(); } catch {}
           remote.once('drain', () => { try { ws._socket.resume(); } catch {} });
         }
+      } else if (!remote) {
+        pendingBytes += chunk.length;
+        if (pendingBytes > 1024 * 1024) return fail();
+        pending.push(chunk);
       }
       return;
     }
@@ -585,15 +595,22 @@ wss.on('connection', (ws, req) => {
 
     headerDone = true;
     const rest = buf.subarray(headerEnd);
+    if (rest.length) { pending.push(Buffer.from(rest)); pendingBytes += rest.length; }
+    const dialStart = Date.now();
     console.log('vless conn', line.id, '->', host + ':' + port);
+    // Answer the VLESS handshake immediately so the client starts its
+    // TLS handshake in parallel with our upstream dial; its bytes are
+    // buffered in `pending` and flushed when the dial lands.
+    if (ws.readyState === ws.OPEN) ws.send(Buffer.from([0, 0]));
     dialViaProxy(line, host, port, (err, sock, proxyRest) => {
-      if (err) return fail();
-      console.log('dial ok', line.id);
+      if (err) { console.log('dial fail', line.id, Date.now() - dialStart + 'ms'); return fail(); }
+      console.log('dial ok', line.id, Date.now() - dialStart + 'ms');
       remote = sock;
       remote.setTimeout(0);
-      ws.send(Buffer.from([0, 0]));
       if (proxyRest && proxyRest.length && ws.readyState === ws.OPEN) ws.send(proxyRest);
-      if (rest.length) remote.write(rest);
+      for (const p of pending) remote.write(p);
+      pending = [];
+      pendingBytes = 0;
       remote.on('data', (d) => {
         if (ws.readyState !== ws.OPEN) return;
         ws.send(d);
